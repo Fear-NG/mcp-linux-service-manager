@@ -1,6 +1,7 @@
 {
   "code-runner.executorMap": {
-    "c": "cd $dir && make && ./mcp-service-manager"
+    "c": "cd $dir && ./start_all.sh",
+    "shellscript": "bash $fullFileName"
   },
   "code-runner.runInTerminal": true,
   "code-runner.saveFileBeforeRun": true,

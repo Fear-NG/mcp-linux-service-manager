@@ -36,13 +36,24 @@
       }
     },
     {
-      "label": "Build & Run",
+      "label": "Run All (Server + LAN Client)",
       "type": "shell",
-      "command": "make && ./mcp-service-manager",
+      "command": "./start_all.sh",
       "group": {
         "kind": "test",
         "isDefault": true
       },
+      "problemMatcher": ["$gcc"],
+      "presentation": {
+        "reveal": "always",
+        "panel": "new",
+        "focus": true
+      }
+    },
+    {
+      "label": "Build & Run",
+      "type": "shell",
+      "command": "make && ./mcp-service-manager",
       "problemMatcher": ["$gcc"],
       "presentation": {
         "reveal": "always",

@@ -18,9 +18,13 @@
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <ctype.h>
 #include <signal.h>
+#include <time.h>
 #include <cjson/cJSON.h>
 
 #define VERSION "2.2.0-foss"
@@ -29,9 +33,48 @@
 
 static volatile int g_running = 1;
 static int g_web_port = DEFAULT_WEB_PORT;
+static char g_bind_host[64] = "0.0.0.0";
+static char g_lan_ip[64] = "127.0.0.1";
+static int g_lan_mode = 1;
 static int g_server_fd = -1;
 static int g_enable_web = 1;
 static int g_enable_mcp = 1;
+static pthread_mutex_t g_event_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_last_action[64] = "idle";
+static char g_last_service[128] = "";
+static char g_last_event_time[32] = "";
+
+void record_event(const char *action, const char *service) {
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    localtime_r(&now, &tm_buf);
+    pthread_mutex_lock(&g_event_lock);
+    snprintf(g_last_action, sizeof(g_last_action), "%s", action ? action : "unknown");
+    snprintf(g_last_service, sizeof(g_last_service), "%s", service ? service : "");
+    strftime(g_last_event_time, sizeof(g_last_event_time), "%H:%M:%S", &tm_buf);
+    pthread_mutex_unlock(&g_event_lock);
+}
+
+void detect_lan_ip(char *buf, size_t sz) {
+    snprintf(buf, sz, "127.0.0.1");
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) == -1) return;
+
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP)) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+
+        struct sockaddr_in *sa = (struct sockaddr_in *)ifa->ifa_addr;
+        char ip_tmp[INET_ADDRSTRLEN] = {0};
+        if (inet_ntop(AF_INET, &(sa->sin_addr), ip_tmp, sizeof(ip_tmp))) {
+            snprintf(buf, sz, "%s", ip_tmp);
+            break;
+        }
+    }
+    freeifaddrs(ifaddr);
+}
 
 void handle_signal(int sig) {
     (void)sig;
@@ -163,11 +206,15 @@ void* web_dashboard_thread(void *arg) {
     if ((g_server_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1) return NULL;
 
     setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR | SO_REUSEPORT, &opt, sizeof(opt));
+    memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
+    if (inet_pton(AF_INET, g_bind_host, &address.sin_addr) <= 0) {
+        address.sin_addr.s_addr = INADDR_ANY;
+    }
     address.sin_port = htons(g_web_port);
 
     if (bind(g_server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
+        fprintf(stderr, "[WEB] Lỗi bind %s:%d (cổng có thể đang được dùng).\n", g_bind_host, g_web_port);
         close(g_server_fd);
         g_server_fd = -1;
         return NULL;
@@ -210,6 +257,20 @@ void* web_dashboard_thread(void *arg) {
             continue;
         }
 
+        // Handle CORS preflight for LAN/remote API clients
+        if (strncmp(req_buf, "OPTIONS ", 8) == 0) {
+            const char *opt_resp =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type\r\n"
+                "Connection: close\r\n\r\n";
+            ssize_t w_opt = write(new_socket, opt_resp, strlen(opt_resp));
+            (void)w_opt;
+            close(new_socket);
+            continue;
+        }
+
         // ===============================================
         // 1. HEALTH CHECK ENDPOINT: GET /health or /api/health
         // ===============================================
@@ -222,19 +283,26 @@ void* web_dashboard_thread(void *arg) {
             char *uptime_str = run_cmd_safe(uptime_argv);
             uptime_str[strcspn(uptime_str, "\r\n")] = 0;
 
+            char lan_url[128];
+            snprintf(lan_url, sizeof(lan_url), "http://%s:%d", g_lan_mode ? g_lan_ip : "127.0.0.1", g_web_port);
+
             cJSON *health_json = cJSON_CreateObject();
             cJSON_AddStringToObject(health_json, "status", "UP");
             cJSON_AddStringToObject(health_json, "version", VERSION);
             cJSON_AddStringToObject(health_json, "systemd_state", sys_state);
             cJSON_AddStringToObject(health_json, "uptime", uptime_str);
             cJSON_AddNumberToObject(health_json, "port", g_web_port);
+            cJSON_AddStringToObject(health_json, "bind_host", g_bind_host);
+            cJSON_AddStringToObject(health_json, "lan_ip", g_lan_ip);
+            cJSON_AddStringToObject(health_json, "lan_url", lan_url);
+            cJSON_AddBoolToObject(health_json, "lan_mode", g_lan_mode);
 
             char *json_txt = cJSON_PrintUnformatted(health_json);
             cJSON_Delete(health_json);
 
             char http_hdr[512];
             snprintf(http_hdr, sizeof(http_hdr),
-                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                      strlen(json_txt));
             ssize_t w1 = write(new_socket, http_hdr, strlen(http_hdr));
             ssize_t w2 = write(new_socket, json_txt, strlen(json_txt));
@@ -251,6 +319,10 @@ void* web_dashboard_thread(void *arg) {
         // 2. METRICS ENDPOINT: GET /api/metrics
         // ===============================================
         if (strncmp(req_buf, "GET /api/metrics", 16) == 0) {
+            char *status_argv[] = {"/bin/systemctl", "is-system-running", NULL};
+            char *sys_state = run_cmd_safe(status_argv);
+            sys_state[strcspn(sys_state, "\r\n")] = 0;
+
             char *load_argv[] = {"/bin/cat", "/proc/loadavg", NULL};
             char *load_str = run_cmd_safe(load_argv);
             double l1 = 0.0, l5 = 0.0, l15 = 0.0;
@@ -263,7 +335,14 @@ void* web_dashboard_thread(void *arg) {
             char *uptime_str = run_cmd_safe(uptime_argv);
             uptime_str[strcspn(uptime_str, "\r\n")] = 0;
 
+            char *failed_argv[] = {"/bin/systemctl", "--failed", "--no-legend", "--plain", NULL};
+            char *failed_units = run_cmd_safe(failed_argv);
+
+            char lan_url[128];
+            snprintf(lan_url, sizeof(lan_url), "http://%s:%d", g_lan_mode ? g_lan_ip : "127.0.0.1", g_web_port);
+
             cJSON *metrics_json = cJSON_CreateObject();
+            cJSON_AddStringToObject(metrics_json, "systemd_state", sys_state);
             cJSON_AddStringToObject(metrics_json, "uptime", uptime_str);
             cJSON *load_obj = cJSON_CreateObject();
             cJSON_AddNumberToObject(load_obj, "1m", l1);
@@ -271,13 +350,23 @@ void* web_dashboard_thread(void *arg) {
             cJSON_AddNumberToObject(load_obj, "15m", l15);
             cJSON_AddItemToObject(metrics_json, "loadavg", load_obj);
             cJSON_AddStringToObject(metrics_json, "memory_table", free_str);
+            cJSON_AddStringToObject(metrics_json, "failed_units", failed_units);
+            cJSON_AddStringToObject(metrics_json, "lan_ip", g_lan_ip);
+            cJSON_AddStringToObject(metrics_json, "lan_url", lan_url);
+            cJSON_AddNumberToObject(metrics_json, "port", g_web_port);
+
+            pthread_mutex_lock(&g_event_lock);
+            cJSON_AddStringToObject(metrics_json, "last_action", g_last_action);
+            cJSON_AddStringToObject(metrics_json, "last_service", g_last_service);
+            cJSON_AddStringToObject(metrics_json, "last_event_time", g_last_event_time);
+            pthread_mutex_unlock(&g_event_lock);
 
             char *json_txt = cJSON_PrintUnformatted(metrics_json);
             cJSON_Delete(metrics_json);
 
             char http_hdr[512];
             snprintf(http_hdr, sizeof(http_hdr),
-                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                      strlen(json_txt));
             ssize_t w1 = write(new_socket, http_hdr, strlen(http_hdr));
             ssize_t w2 = write(new_socket, json_txt, strlen(json_txt));
@@ -285,9 +374,82 @@ void* web_dashboard_thread(void *arg) {
             close(new_socket);
 
             free(json_txt);
+            free(sys_state);
             free(load_str);
             free(free_str);
             free(uptime_str);
+            free(failed_units);
+            continue;
+        }
+
+        // ===============================================
+        // 2B. PRACTICAL OPS ENDPOINT: GET /api/ops?cmd=disk|ports|errors|top|info
+        // ===============================================
+        if (strncmp(req_buf, "GET /api/ops", 12) == 0) {
+            char cmd_name[32] = "disk";
+            char *q = strstr(req_buf, "cmd=");
+            if (q) {
+                q += 4;
+                size_t k = 0;
+                while (q[k] && q[k] != '&' && q[k] != ' ' && q[k] != '\r' && q[k] != '\n' && k < sizeof(cmd_name) - 1) {
+                    cmd_name[k] = q[k];
+                    k++;
+                }
+                cmd_name[k] = '\0';
+            }
+
+            const char *title = "Kiểm tra hệ thống";
+            char *ops_out = NULL;
+            if (strcmp(cmd_name, "disk") == 0) {
+                title = "💾 Dung lượng ổ đĩa";
+                char *argv[] = {"/bin/df", "-h", "-x", "tmpfs", "-x", "devtmpfs", NULL};
+                ops_out = run_cmd_safe(argv);
+            } else if (strcmp(cmd_name, "ports") == 0) {
+                title = "🌐 Các cổng mạng đang lắng nghe";
+                char *argv[] = {"/bin/ss", "-tlnp", NULL};
+                ops_out = run_cmd_safe(argv);
+            } else if (strcmp(cmd_name, "errors") == 0) {
+                title = "📜 15 log lỗi hệ thống gần nhất";
+                char *argv[] = {"/usr/bin/sudo", "/bin/journalctl", "-p", "err", "-n", "15", "--no-pager", NULL};
+                ops_out = run_cmd_safe(argv);
+            } else if (strcmp(cmd_name, "top") == 0) {
+                title = "⚡ Top tiến trình tiêu tốn CPU";
+                char *argv[] = {"/bin/ps", "-eo", "pid,comm,pcpu,pmem,etime", "--sort=-pcpu", NULL};
+                ops_out = run_cmd_safe(argv);
+                int lines = 0;
+                for (char *p = ops_out; *p; p++) {
+                    if (*p == '\n' && ++lines >= 15) { *p = '\0'; break; }
+                }
+            } else if (strcmp(cmd_name, "info") == 0) {
+                title = "🖥️ Thông tin Kernel & OS";
+                char *argv[] = {"/bin/uname", "-a", NULL};
+                ops_out = run_cmd_safe(argv);
+            } else {
+                title = "⚠️ Lệnh không hợp lệ";
+                ops_out = strdup("Chỉ hỗ trợ: disk, ports, errors, top, info");
+            }
+
+            record_event(cmd_name, "host-ops");
+
+            cJSON *ops_json = cJSON_CreateObject();
+            cJSON_AddStringToObject(ops_json, "cmd", cmd_name);
+            cJSON_AddStringToObject(ops_json, "title", title);
+            cJSON_AddStringToObject(ops_json, "output", (ops_out && strlen(ops_out) > 0) ? ops_out : "Không có dữ liệu trả về");
+
+            char *json_txt = cJSON_PrintUnformatted(ops_json);
+            cJSON_Delete(ops_json);
+
+            char http_hdr[512];
+            snprintf(http_hdr, sizeof(http_hdr),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                     strlen(json_txt));
+            ssize_t w1 = write(new_socket, http_hdr, strlen(http_hdr));
+            ssize_t w2 = write(new_socket, json_txt, strlen(json_txt));
+            (void)w1; (void)w2;
+            close(new_socket);
+
+            free(json_txt);
+            free(ops_out);
             continue;
         }
 
@@ -329,7 +491,7 @@ void* web_dashboard_thread(void *arg) {
                 int auto_filled = 0;
                 if (strlen(service) == 0) {
                     auto_filled = 1;
-                    if (strcmp(action, "diagnose") == 0 || strcmp(action, "stop") == 0 || strcmp(action, "reset-failed") == 0) {
+                    if (strcmp(action, "diagnose") == 0 || strcmp(action, "reset-failed") == 0) {
                         snprintf(service, sizeof(service), "demo-crash");
                     } else if (strcmp(action, "reload") == 0) {
                         snprintf(service, sizeof(service), "systemd-resolved");
@@ -337,12 +499,16 @@ void* web_dashboard_thread(void *arg) {
                         snprintf(service, sizeof(service), "cron");
                     }
                 }
-                snprintf(current_service, sizeof(current_service), "%s", service);
+                // Chỉ giữ lại tên trong ô nếu người dùng chủ động nhập/chọn;
+                // nếu auto-default thì để trống để nút tiếp theo vẫn chạy đúng mặc định của nút đó!
+                if (!auto_filled) {
+                    snprintf(current_service, sizeof(current_service), "%s", service);
+                }
 
                 char fill_notice[256] = {0};
                 if (auto_filled) {
                     snprintf(fill_notice, sizeof(fill_notice),
-                             "<div style='margin-bottom:8px;font-size:0.85rem;color:#89b4fa;'>⚡ <b>Fill sẵn tự động:</b> Ô nhập để trống nên đã áp dụng dịch vụ mặc định <code>%s</code> cho hành động <b>%s</b>.</div>",
+                             "<div style='margin-bottom:8px;font-size:0.85rem;color:#89b4fa;'>⚡ <b>Chạy nhanh mặc định:</b> Không cần nhập — đã thực thi ngay <code>%s</code> cho nút <b>%s</b>.</div>",
                              service, action);
                 }
 
@@ -350,6 +516,7 @@ void* web_dashboard_thread(void *arg) {
                     snprintf(action_feedback, 16384,
                              "<div class='alert err'>❌ <b>Lỗi:</b> Tên dịch vụ <code>%s</code> không hợp lệ! Chỉ cho phép [a-zA-Z0-9_-.@]</div>", service);
                 } else if (strcmp(action, "diagnose") == 0) {
+                    record_event(action, service);
                     char *show_argv[] = {"/bin/systemctl", "show", service, "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts,MainPID", NULL};
                     char *show_res = run_cmd_safe(show_argv);
                     char *log_argv[] = {"/usr/bin/sudo", "/bin/journalctl", "-u", service, "-n", "20", "--no-pager", NULL};
@@ -358,25 +525,79 @@ void* web_dashboard_thread(void *arg) {
                     snprintf(action_feedback, 16384,
                              "<div class='alert info'>%s🔍 <b>Báo cáo chẩn đoán chuyên sâu cho <code>%s</code>:</b>"
                              "<pre>--- THÔNG SỐ KỸ THUẬT ---\n%s\n--- 20 DÒNG LOG GẦN NHẤT ---\n%s</pre></div>",
-                             fill_notice, service, show_res, strlen(log_res) > 0 ? log_res : "(Không có dữ liệu log)");
+                             fill_notice, service, show_res, strlen(log_res) > 0 ? log_res : "Không có dữ liệu log");
                     free(show_res);
                     free(log_res);
                 } else if (is_allowed_action(action)) {
-                    char *argv[] = {"/usr/bin/sudo", "/bin/systemctl", action, service, NULL};
+                    record_event(action, service);
+                    const char *exec_action = action;
+                    char reload_note[256] = {0};
+
+                    // Nếu gọi reload khi service đang dừng hoặc không hỗ trợ reload, tự chuyển sang reload-or-restart để chạy lại bình thường
+                    if (strcmp(action, "reload") == 0) {
+                        char *chk_argv[] = {"/bin/systemctl", "show", service, "--property=CanReload,ActiveState", NULL};
+                        char *chk_res = run_cmd_safe(chk_argv);
+                        int is_active = (strstr(chk_res, "ActiveState=active") != NULL);
+                        int can_reload = (strstr(chk_res, "CanReload=yes") != NULL);
+                        free(chk_res);
+                        if (!is_active || !can_reload) {
+                            exec_action = "reload-or-restart";
+                            snprintf(reload_note, sizeof(reload_note),
+                                     "<div style='margin-bottom:8px;font-size:0.84rem;color:#f9e2af;'>ℹ Dịch vụ <code>%s</code> đang dừng hoặc không hỗ trợ reload trực tiếp nên đã tự chuyển sang <b>reload-or-restart</b> để khởi động lại an toàn.</div>",
+                                     service);
+                        }
+                    }
+
+                    // Reset trạng thái lỗi cũ trước khi start/restart dịch vụ thông thường
+                    if ((strcmp(action, "start") == 0 || strcmp(action, "restart") == 0 || strcmp(exec_action, "reload-or-restart") == 0)
+                        && strncmp(service, "demo-crash", 10) != 0) {
+                        char *rf_argv[] = {"/usr/bin/sudo", "/bin/systemctl", "reset-failed", service, NULL};
+                        char *rf_res = run_cmd_safe(rf_argv);
+                        free(rf_res);
+                    }
+
+                    char *argv[] = {"/usr/bin/sudo", "/bin/systemctl", (char*)exec_action, service, NULL};
                     char *cmd_res = run_cmd_safe(argv);
 
-                    // Khi stop hoặc reset-failed trên service, đảm bảo reset-failed được kích hoạt để khôi phục OS
+                    // Khi stop trên service, đảm bảo reset-failed để khôi phục OS sạch sẽ
                     if (strcmp(action, "stop") == 0) {
                         char *rf_argv[] = {"/usr/bin/sudo", "/bin/systemctl", "reset-failed", service, NULL};
                         char *rf_res = run_cmd_safe(rf_argv);
                         free(rf_res);
                     }
 
-                    snprintf(action_feedback, 16384,
-                             "<div class='alert ok'>%s✅ <b>Kết quả thực thi lệnh <code>systemctl %s %s</code>:</b>"
-                             "<pre>%s</pre></div>",
-                             fill_notice, action, service, strlen(cmd_res) > 0 ? cmd_res : "Thao tác hoàn tất thành công (Return code 0).");
-                    free(cmd_res);
+                    // Nếu start demo-crash, kiểm tra ngay xem service đã crash như kịch bản chưa
+                    if (strcmp(action, "start") == 0 && strncmp(service, "demo-crash", 10) == 0) {
+                        usleep(200000);
+                        char *act_chk[] = {"/bin/systemctl", "is-active", service, NULL};
+                        char *act_state = run_cmd_safe(act_chk);
+                        act_state[strcspn(act_state, "\r\n")] = 0;
+                        if (strcmp(act_state, "failed") == 0) {
+                            char *log_argv[] = {"/usr/bin/sudo", "/bin/journalctl", "-u", service, "-n", "5", "--no-pager", NULL};
+                            char *log_res = run_cmd_safe(log_argv);
+                            snprintf(action_feedback, 16384,
+                                     "<div class='alert err'>%s💥 <b>Đã kích hoạt kịch bản crash thành công cho <code>%s</code>!</b><br>"
+                                     "<span style='font-size:0.86rem;'>Service thoát lỗi với exit-code 1 → Hệ điều hành đã chuyển sang <b>DEGRADED</b>. Hãy bấm <b>Diagnose</b> hoặc <b>Khôi phục OS</b> để tiếp tục demo!</span>"
+                                     "<pre>%s</pre></div>",
+                                     fill_notice, service, strlen(log_res) > 0 ? log_res : "ActiveState=failed");
+                            free(log_res);
+                            free(act_state);
+                            free(cmd_res);
+                        } else {
+                            snprintf(action_feedback, 16384,
+                                     "<div class='alert ok'>%s✅ <b>Kết quả thực thi lệnh <code>systemctl %s %s</code>:</b>"
+                                     "<pre>Trạng thái: %s\n%s</pre></div>",
+                                     fill_notice, exec_action, service, act_state, strlen(cmd_res) > 0 ? cmd_res : "Thao tác hoàn tất thành công.");
+                            free(act_state);
+                            free(cmd_res);
+                        }
+                    } else {
+                        snprintf(action_feedback, 16384,
+                                 "<div class='alert ok'>%s%s✅ <b>Kết quả thực thi lệnh <code>systemctl %s %s</code>:</b>"
+                                 "<pre>%s</pre></div>",
+                                 fill_notice, reload_note, exec_action, service, strlen(cmd_res) > 0 ? cmd_res : "Thao tác hoàn tất thành công.");
+                        free(cmd_res);
+                    }
                 } else {
                     snprintf(action_feedback, 16384,
                              "<div class='alert err'>❌ <b>Lỗi:</b> Hành động <code>%s</code> không được phép!</div>", action);
@@ -430,10 +651,12 @@ void* web_dashboard_thread(void *arg) {
         char *running_units = run_cmd_safe(running_argv);
         if (strlen(running_units) > 1800) {
             running_units[1800] = '\0';
-            strcat(running_units, "\n... (Đã thu gọn danh sách)");
+            strcat(running_units, "\n... Đã thu gọn danh sách");
         }
 
         int is_degraded = (strcmp(sys_state, "running") != 0);
+        char lan_url[128];
+        snprintf(lan_url, sizeof(lan_url), "http://%s:%d", g_lan_mode ? g_lan_ip : "127.0.0.1", g_web_port);
 
         char *html_body = malloc(BUFFER_SIZE);
         snprintf(html_body, BUFFER_SIZE,
@@ -444,8 +667,8 @@ void* web_dashboard_thread(void *arg) {
             "@keyframes pulse{0%%{opacity:1;transform:scale(1);}50%%{opacity:0.4;transform:scale(1.2);}100%%{opacity:1;transform:scale(1);}}"
             "body{font-family:'Segoe UI',-apple-system,BlinkMacSystemFont,Roboto,Helvetica,Arial,sans-serif;background:#0f111a;color:#cdd6f4;line-height:1.6;padding:2rem 1rem;}"
             ".container{max-width:1100px;margin:0 auto;display:flex;flex-direction:column;gap:1.5rem;}"
-            ".header{display:flex;justify-content:space-between;align-items:center;background:#181926;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:1.25rem 1.75rem;box-shadow:0 8px 30px rgba(0,0,0,0.25);}"
-            ".title-wrap{display:flex;align-items:center;gap:12px;}"
+            ".header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:#181926;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:1.25rem 1.75rem;box-shadow:0 8px 30px rgba(0,0,0,0.25);}"
+            ".title-wrap{display:flex;align-items:center;gap:12px;flex-wrap:wrap;}"
             "h1{font-size:1.75rem;font-weight:800;background:linear-gradient(135deg,#89b4fa,#cba6f7);-webkit-background-clip:text;-webkit-text-fill-color:transparent;display:flex;align-items:center;gap:10px;}"
             ".foss-tag{font-size:0.75rem;background:#313244;color:#a6e3a1;padding:3px 9px;border-radius:6px;font-weight:700;border:1px solid rgba(166,227,161,0.25);-webkit-text-fill-color:#a6e3a1;}"
             ".status-badge{display:flex;align-items:center;gap:8px;padding:7px 16px;border-radius:999px;font-weight:700;font-size:0.85rem;text-transform:uppercase;letter-spacing:0.6px;}"
@@ -459,8 +682,16 @@ void* web_dashboard_thread(void *arg) {
             ".metric-box:hover{transform:translateY(-2px);border-color:rgba(137,180,250,0.35);}"
             ".metric-title{font-size:0.72rem;color:#a6adc8;text-transform:uppercase;letter-spacing:0.8px;margin-bottom:8px;font-weight:700;display:flex;align-items:center;gap:6px;}"
             ".metric-val{font-size:1.15rem;font-weight:700;color:#f8fafc;word-break:break-word;}"
+            ".lan-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;background:linear-gradient(135deg,#181926,#1e2235);border:1px solid rgba(137,180,250,0.3);border-radius:14px;padding:0.95rem 1.4rem;box-shadow:0 6px 20px rgba(0,0,0,0.22);}"
+            ".lan-info{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:0.9rem;}"
+            ".lan-url{font-family:'JetBrains Mono','Fira Code',monospace;background:#11111b;color:#89dceb;padding:5px 12px;border-radius:8px;border:1px solid rgba(137,220,235,0.3);font-weight:700;font-size:0.88rem;user-select:all;}"
+            ".lan-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
+            ".lan-btn{background:#24253a;color:#cdd6f4;border:1px solid #3b3d54;padding:6px 12px;border-radius:8px;font-size:0.8rem;font-weight:600;cursor:pointer;transition:all 0.2s;}"
+            ".lan-btn:hover{background:#35374e;border-color:#89b4fa;color:#fff;}"
+            ".lan-btn.active{background:#89b4fa;color:#11111b;border-color:#89b4fa;}"
+            ".live-tag{display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;font-weight:700;color:#a6e3a1;background:rgba(166,227,161,0.1);border:1px solid rgba(166,227,161,0.3);padding:4px 10px;border-radius:999px;}"
             ".card{width:100%%;background:#181926;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:1.6rem;box-shadow:0 8px 30px rgba(0,0,0,0.25);display:flex;flex-direction:column;gap:1.1rem;}"
-            ".card-header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid rgba(255,255,255,0.06);padding-bottom:0.9rem;}"
+            ".card-header{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;border-bottom:1px solid rgba(255,255,255,0.06);padding-bottom:0.9rem;}"
             ".card-title-group{display:flex;align-items:center;gap:10px;}"
             ".card-title-group h3{color:#f8fafc;font-size:1.15rem;font-weight:700;}"
             ".card-badge{font-size:0.75rem;font-weight:700;padding:4px 10px;border-radius:6px;letter-spacing:0.5px;background:#24253a;color:#a6adc8;border:1px solid #3b3d54;}"
@@ -476,7 +707,7 @@ void* web_dashboard_thread(void *arg) {
             ".chip-danger{border-color:rgba(243,139,168,0.4);color:#f38ba8;background:rgba(243,139,168,0.08);}"
             ".chip-danger:hover{background:rgba(243,139,168,0.2);border-color:#f38ba8;}"
             ".rule-tip{font-size:0.8rem;color:#a6adc8;display:flex;align-items:center;gap:6px;background:rgba(255,255,255,0.03);padding:8px 12px;border-radius:8px;border:1px dashed rgba(255,255,255,0.1);}"
-            ".btn-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;}"
+            ".btn-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;}"
             ".btn{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;height:54px;border:none;border-radius:10px;font-weight:700;font-size:0.86rem;cursor:pointer;color:#11111b;transition:all 0.2s cubic-bezier(0.4,0,0.2,1);padding:5px 4px;}"
             ".btn:hover{filter:brightness(1.12);transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,0.3);}"
             ".btn:active{transform:translateY(0);filter:brightness(0.95);}"
@@ -505,10 +736,42 @@ void* web_dashboard_thread(void *arg) {
             ".footer a{color:#89b4fa;text-decoration:none;margin:0 12px;font-weight:600;transition:color 0.15s;}"
             ".footer a:hover{color:#b4befe;text-decoration:underline;}"
             "@media(max-width:850px){.metrics-grid{grid-template-columns:1fr 1fr;}.btn-grid{grid-template-columns:repeat(3,1fr);}}"
+            "@media(max-width:560px){body{padding:1rem 0.6rem;}.metrics-grid{grid-template-columns:1fr;}.btn-grid{grid-template-columns:repeat(2,1fr);}h1{font-size:1.3rem;}}"
             "</style>"
             "<script>"
             "function pickService(name){var inp=document.getElementById('svc_input');inp.value=name;inp.focus();}"
-            "function handleBtn(action,defaultSvc){var inp=document.getElementById('svc_input');if(!inp.value||!inp.value.trim()){inp.value=defaultSvc;}document.getElementById('action_input').value=action;document.getElementById('svc_form').submit();}"
+            "function handleBtn(action,defaultSvc){var inp=document.getElementById('svc_input');var val=inp.value?inp.value.trim():'';document.getElementById('action_input').value=action;if(!val){inp.value='';}document.getElementById('svc_form').submit();}"
+            "function runDemo(action,svc){document.getElementById('svc_input').value=svc;document.getElementById('action_input').value=action;document.getElementById('svc_form').submit();}"
+            "function runOps(cmd){"
+            "  var box=document.getElementById('ops_output_wrap');var ttl=document.getElementById('ops_title');var pre=document.getElementById('ops_pre');"
+            "  box.style.display='block';ttl.textContent='⏳ Đang thực thi '+cmd+'...';pre.textContent='Vui lòng chờ...';"
+            "  fetch('/api/ops?cmd='+encodeURIComponent(cmd)).then(function(r){return r.json();}).then(function(d){"
+            "    ttl.textContent=d.title;pre.textContent=d.output;"
+            "  }).catch(function(e){ttl.textContent='❌ Lỗi kết nối';pre.textContent=String(e);});"
+            "}"
+            "function copyLanUrl(btn){var txt=document.getElementById('lan_url_text').textContent;if(navigator.clipboard){navigator.clipboard.writeText(txt).then(function(){btn.textContent='✅ Đã copy';setTimeout(function(){btn.textContent='📋 Copy Link';},1600);});}else{var ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);btn.textContent='✅ Đã copy';setTimeout(function(){btn.textContent='📋 Copy Link';},1600);}}"
+            "var liveTimer=null;"
+            "function setRefresh(ms){"
+            "  if(liveTimer){clearInterval(liveTimer);liveTimer=null;}"
+            "  ['rf_0','rf_2000','rf_5000'].forEach(function(id){var b=document.getElementById(id);if(b)b.classList.remove('active');});"
+            "  var ab=document.getElementById('rf_'+ms);if(ab)ab.classList.add('active');"
+            "  var lt=document.getElementById('live_status');"
+            "  if(ms>0){pollLive();liveTimer=setInterval(pollLive,ms);if(lt)lt.textContent='LIVE • '+(ms/1000)+'s';}"
+            "  else{if(lt)lt.textContent='PAUSED';}"
+            "}"
+            "function pollLive(){"
+            "  fetch('/api/metrics').then(function(r){return r.json();}).then(function(d){"
+            "    var u=document.getElementById('m_uptime');if(u)u.textContent=d.uptime;"
+            "    var l=document.getElementById('m_load');if(l&&d.loadavg)l.textContent=d.loadavg['1m'].toFixed(2)+' '+d.loadavg['5m'].toFixed(2)+' '+d.loadavg['15m'].toFixed(2);"
+            "    var mem=document.getElementById('log_mem');if(mem&&d.memory_table)mem.textContent=d.memory_table;"
+            "    var deg=(d.systemd_state!=='running');"
+            "    var sb=document.getElementById('os_badge');if(sb){sb.className='status-badge '+(deg?'badge-warn':'badge-ok');sb.innerHTML=\"<span class='pulse-dot \"+(deg?'dot-warn':'dot-ok')+\"'></span>OS: \"+d.systemd_state;}"
+            "    var fb=document.getElementById('failed_badge');if(fb){fb.textContent=deg?'Attention Required':'All Normal';fb.style.color=deg?'#f38ba8':'#a6e3a1';fb.style.borderColor=deg?'rgba(243,139,168,0.4)':'rgba(166,227,161,0.4)';}"
+            "    var fl=document.getElementById('log_failed');if(fl){fl.textContent=(d.failed_units&&d.failed_units.trim().length>0)?d.failed_units:'✅ Không có service nào bị lỗi. Hệ thống hoạt động hoàn hảo!';}"
+            "    var lu=document.getElementById('last_sync');if(lu){lu.textContent=new Date().toLocaleTimeString();}"
+            "  }).catch(function(){});"
+            "}"
+            "window.addEventListener('load',function(){setRefresh(2000);});"
             "</script>"
             "</head><body><div class='container'>"
             "<header class='header'>"
@@ -516,25 +779,42 @@ void* web_dashboard_thread(void *arg) {
             "<h1>🚀 MCP Linux Service Center</h1>"
             "<span class='foss-tag'>FOSS v" VERSION "</span>"
             "</div>"
-            "<div class='status-badge %s'><span class='pulse-dot %s'></span>OS: %s</div>"
+            "<div id='os_badge' class='status-badge %s'><span class='pulse-dot %s'></span>OS: %s</div>"
             "</header>"
             "<div class='metrics-grid'>"
-            "<div class='metric-box'><div class='metric-title'>⏱ Uptime</div><div class='metric-val'>%s</div></div>"
-            "<div class='metric-box'><div class='metric-title'>🔥 Tải CPU (1/5/15m)</div><div class='metric-val'>%s</div></div>"
+            "<div class='metric-box'><div class='metric-title'>⏱ Uptime</div><div id='m_uptime' class='metric-val'>%s</div></div>"
+            "<div class='metric-box'><div class='metric-title'>🔥 Tải CPU</div><div id='m_load' class='metric-val'>%s</div></div>"
             "<div class='metric-box'><div class='metric-title'>🧠 MCP Protocol</div><div class='metric-val' style='color:#a6e3a1;'>Standard Stdio</div></div>"
-            "<div class='metric-box'><div class='metric-title'>🌐 REST & Web</div><div class='metric-val' style='color:#89b4fa;'>Port %d (Active)</div></div>"
+            "<div class='metric-box'><div class='metric-title'>🌐 REST & Web</div><div class='metric-val' style='color:#89b4fa;'>Port %d</div></div>"
+            "</div>"
+            "<!-- LAN DEMO BAR -->"
+            "<div class='lan-bar'>"
+            "<div class='lan-info'>"
+            "<span>📡</span>"
+            "<span><b>%s:</b></span>"
+            "<span id='lan_url_text' class='lan-url'>%s</span>"
+            "<button type='button' class='lan-btn' onclick='copyLanUrl(this)'>📋 Copy Link</button>"
+            "<span class='live-tag'><span class='pulse-dot dot-ok'></span><span id='live_status'>LIVE • 2s</span></span>"
+            "</div>"
+            "<div class='lan-controls'>"
+            "<span style='font-size:0.78rem;color:#a6adc8;'>Cập nhật:</span>"
+            "<button type='button' id='rf_0' class='lan-btn' onclick='setRefresh(0)'>Tắt</button>"
+            "<button type='button' id='rf_2000' class='lan-btn active' onclick='setRefresh(2000)'>2s</button>"
+            "<button type='button' id='rf_5000' class='lan-btn' onclick='setRefresh(5000)'>5s</button>"
+            "<span style='font-size:0.75rem;color:#6c7086;'>Đồng bộ: <b id='last_sync'>--:--:--</b></span>"
+            "</div>"
             "</div>"
             "%s"
-            "<!-- CARD 1: CONTROL PANEL -->"
+            "<!-- UNIFIED CONTROL & DEMO PANEL -->"
             "<section class='card'>"
             "<div class='card-header'>"
-            "<div class='card-title-group'><span>⚡</span><h3>Bảng điều khiển & Chẩn đoán dịch vụ</h3></div>"
+            "<div class='card-title-group'><span>⚡</span><h3>Bảng điều khiển, Chẩn đoán & Demo vận hành</h3></div>"
             "<span class='card-badge'>Systemd Supervisor</span>"
             "</div>"
             "<form id='svc_form' action='/api/action' method='POST' onsubmit=\"if(!document.getElementById('action_input').value)document.getElementById('action_input').value='status';\" style='display:flex;flex-direction:column;gap:1rem;'>"
             "<input type='hidden' id='action_input' name='action' value=''>"
             "<div class='input-wrap'>"
-            "<input type='text' id='svc_input' name='service' value='%s' placeholder='Nhập tên dịch vụ (ví dụ: cron, ssh, getty@tty1, demo-crash)...'>"
+            "<input type='text' id='svc_input' name='service' value='%s' placeholder='Nhập tên dịch vụ...'>"
             "<button type='button' class='btn-clear' onclick=\"document.getElementById('svc_input').value='';document.getElementById('svc_input').focus();\" title='Xóa trắng ô nhập'>✕</button>"
             "</div>"
             "<div class='chips'>"
@@ -543,78 +823,98 @@ void* web_dashboard_thread(void *arg) {
             "<span class='chip' onclick=\"pickService('ssh')\">ssh</span>"
             "<span class='chip' onclick=\"pickService('systemd-resolved')\">systemd-resolved</span>"
             "<span class='chip' onclick=\"pickService('getty@tty1')\">getty@tty1</span>"
-            "<span class='chip chip-danger' onclick=\"pickService('demo-crash')\">🧪 demo-crash (Test lỗi)</span>"
-            "<span class='chip' onclick=\"pickService('')\" style='background:#1e1e2e;color:#a6adc8;border-color:#313244;'>🗑 Xóa trắng</span>"
             "</div>"
             "<div class='rule-tip'>"
-            "<span>💡</span><span><b>Cơ chế thông minh:</b> Để trống ô nhập ➔ nút tự động <b>Fill sẵn</b> mặc định & chạy ngay. Đã có tên ➔ <b>Fill nhanh</b> và thực thi ngay lập tức.</span>"
+            "<span>💡</span><span><b>Cơ chế thông minh:</b> Để trống ô nhập ➔ nút tự động chạy dịch vụ mặc định ngay. Đã có tên ➔ thực thi ngay lập tức.</span>"
             "</div>"
             "<div class='btn-grid'>"
-            "<button type='button' class='btn btn-start' onclick=\"handleBtn('start','cron')\" title='Trống: Chạy cron | Có sẵn: Chạy tên đó'>"
+            "<button type='button' class='btn btn-start' onclick=\"handleBtn('start','cron')\">"
             "<div class='btn-top'><span>▶</span><span>Start</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\" title='Chỉ điền cron vào ô'>Mặc định: cron</span>"
+            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\">Mặc định: cron</span>"
             "</button>"
-            "<button type='button' class='btn btn-stop' onclick=\"handleBtn('stop','demo-crash')\" title='Trống: Dừng demo-crash | Có sẵn: Dừng tên đó'>"
+            "<button type='button' class='btn btn-stop' onclick=\"handleBtn('stop','cron')\">"
             "<div class='btn-top'><span>⏹</span><span>Stop</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('demo-crash');\" title='Chỉ điền demo-crash vào ô'>Mặc định: demo-crash</span>"
+            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\">Mặc định: cron</span>"
             "</button>"
-            "<button type='button' class='btn btn-restart' onclick=\"handleBtn('restart','cron')\" title='Trống: Restart cron | Có sẵn: Restart tên đó'>"
+            "<button type='button' class='btn btn-restart' onclick=\"handleBtn('restart','cron')\">"
             "<div class='btn-top'><span>🔄</span><span>Restart</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\" title='Chỉ điền cron vào ô'>Mặc định: cron</span>"
+            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\">Mặc định: cron</span>"
             "</button>"
-            "<button type='button' class='btn btn-reload' onclick=\"handleBtn('reload','systemd-resolved')\" title='Trống: Reload systemd-resolved | Có sẵn: Reload tên đó'>"
-            "<div class='btn-top'><span>🔁</span><span>Reload</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('systemd-resolved');\" title='Chỉ điền systemd-resolved vào ô'>Mặc định: systemd-resolved</span>"
-            "</button>"
-            "<button type='button' class='btn btn-status' onclick=\"handleBtn('status','cron')\" title='Trống: Xem status cron | Có sẵn: Xem status tên đó'>"
+            "<button type='button' class='btn btn-status' onclick=\"handleBtn('status','cron')\">"
             "<div class='btn-top'><span>ℹ</span><span>Status</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\" title='Chỉ điền cron vào ô'>Mặc định: cron</span>"
+            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('cron');\">Mặc định: cron</span>"
             "</button>"
-            "<button type='button' class='btn btn-diag' onclick=\"handleBtn('diagnose','demo-crash')\" title='Trống: Chẩn đoán demo-crash | Có sẵn: Chẩn đoán tên đó'>"
+            "<button type='button' class='btn btn-diag' onclick=\"handleBtn('diagnose','demo-crash')\">"
             "<div class='btn-top'><span>🔍</span><span>Diagnose</span></div>"
-            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('demo-crash');\" title='Chỉ điền demo-crash vào ô'>Mặc định: demo-crash</span>"
+            "<span class='btn-sub' onclick=\"event.stopPropagation();pickService('demo-crash');\">Mặc định: demo-crash</span>"
+            "</button>"
+            "<button type='button' class='btn btn-stop' onclick=\"runDemo('start','demo-crash')\">"
+            "<div class='btn-top'><span>💥</span><span>Giả lập Crash</span></div>"
+            "<span class='btn-sub'>OS → degraded</span>"
+            "</button>"
+            "<button type='button' class='btn btn-start' onclick=\"runDemo('reset-failed','demo-crash')\">"
+            "<div class='btn-top'><span>🧹</span><span>Khôi phục OS</span></div>"
+            "<span class='btn-sub'>OS → running</span>"
+            "</button>"
+            "<button type='button' class='btn btn-status' onclick=\"runOps('disk')\">"
+            "<div class='btn-top'><span>💾</span><span>Ổ đĩa</span></div>"
+            "<span class='btn-sub'>df -h</span>"
+            "</button>"
+            "<button type='button' class='btn btn-reload' onclick=\"runOps('ports')\">"
+            "<div class='btn-top'><span>🌐</span><span>Cổng mở</span></div>"
+            "<span class='btn-sub'>ss -tlnp</span>"
+            "</button>"
+            "<button type='button' class='btn btn-restart' onclick=\"runOps('errors')\">"
+            "<div class='btn-top'><span>📜</span><span>Log lỗi OS</span></div>"
+            "<span class='btn-sub'>journalctl -p err</span>"
             "</button>"
             "</div>"
             "</form>"
+            "<div id='ops_output_wrap' style='display:none;background:#11111b;border:1px solid rgba(137,180,250,0.3);border-radius:10px;padding:1rem;'>"
+            "<div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;'>"
+            "<b id='ops_title' style='color:#89b4fa;font-size:0.9rem;'>Kết quả</b>"
+            "<button type='button' class='chip' style='padding:2px 9px;font-size:0.75rem;' onclick=\"document.getElementById('ops_output_wrap').style.display='none';\">Đóng</button>"
+            "</div>"
+            "<pre id='ops_pre' style='font-family:monospace;font-size:0.82rem;color:#cdd6f4;overflow-x:auto;max-height:240px;white-space:pre-wrap;'></pre>"
+            "</div>"
             "</section>"
-            "<!-- CARD 2: FAILED UNITS (FULL WIDTH) -->"
+            "<!-- CARD 2: FAILED UNITS -->"
             "<section class='card'>"
             "<div class='card-header'>"
-            "<div class='card-title-group'><span>🚨</span><h3>Dịch vụ đang lỗi (Failed Units)</h3></div>"
-            "<div style='display:flex;align-items:center;gap:8px;'>"
-            "<button type='button' class='chip chip-danger' style='padding:4px 10px;font-size:0.75rem;' onclick=\"pickService('demo-crash');handleBtn('diagnose','demo-crash');\">🔍 Chẩn đoán ngay</button>"
-            "<button type='button' class='chip' style='padding:4px 10px;font-size:0.75rem;background:#a6e3a1;color:#11111b;font-weight:700;' onclick=\"pickService('demo-crash');handleBtn('reset-failed','demo-crash');\">🧹 Khôi phục OS</button>"
-            "<span class='card-badge' style='%s'>%s</span>"
+            "<div class='card-title-group'><span>🚨</span><h3>Dịch vụ đang lỗi</h3></div>"
+            "<span id='failed_badge' class='card-badge' style='%s'>%s</span>"
             "</div>"
-            "</div>"
-            "<pre class='log-view log-failed' onclick=\"pickService('demo-crash');\" title='Nhấp để chọn demo-crash'>%s</pre>"
+            "<pre id='log_failed' class='log-view log-failed' onclick=\"pickService('demo-crash');\" title='Nhấp để chọn demo-crash'>%s</pre>"
             "</section>"
-            "<!-- CARD 3: RUNNING UNITS (FULL WIDTH) -->"
+            "<!-- CARD 3: RUNNING UNITS -->"
             "<section class='card'>"
             "<div class='card-header'>"
-            "<div class='card-title-group'><span>🟢</span><h3>Dịch vụ đang hoạt động (Running Services)</h3></div>"
+            "<div class='card-title-group'><span>🟢</span><h3>Dịch vụ đang hoạt động</h3></div>"
             "<span class='card-badge'>Loaded Active</span>"
             "</div>"
             "<pre class='log-view'>%s</pre>"
             "</section>"
-            "<!-- CARD 4: MEMORY STATUS (FULL WIDTH) -->"
+            "<!-- CARD 4: MEMORY STATUS -->"
             "<section class='card'>"
             "<div class='card-header'>"
-            "<div class='card-title-group'><span>📊</span><h3>Chi tiết bộ nhớ hệ thống (RAM & Swap)</h3></div>"
+            "<div class='card-title-group'><span>📊</span><h3>Chi tiết bộ nhớ hệ thống</h3></div>"
             "<span class='card-badge'>Host Telemetry</span>"
             "</div>"
-            "<pre class='log-view log-memory'>%s</pre>"
+            "<pre id='log_mem' class='log-view log-memory'>%s</pre>"
             "</section>"
             "<footer class='footer'>"
             "<p style='margin-bottom:6px;'>Phần mềm mã nguồn mở MIT • Nhóm tác giả: <b>Nguyễn Thành Nhân</b>, <b>Võ Minh Trí</b>, <b>Đặng Nguyễn Bách Việt</b></p>"
-            "<a href='/health' target='_blank'>Health Check (JSON)</a> | "
-            "<a href='/api/metrics' target='_blank'>REST Metrics (JSON)</a>"
+            "<a href='/health' target='_blank'>Health Check</a> | "
+            "<a href='/api/metrics' target='_blank'>REST Metrics</a>"
             "</footer>"
             "</div></body></html>",
             is_degraded ? "badge-warn" : "badge-ok",
             is_degraded ? "dot-warn" : "dot-ok",
             sys_state,
-            uptime_str, load_str, g_web_port, action_feedback,
+            uptime_str, load_str, g_web_port,
+            g_lan_mode ? "Truy cập LAN" : "Chế độ Local",
+            lan_url,
+            action_feedback,
             current_service,
             is_degraded ? "color:#f38ba8;border-color:rgba(243,139,168,0.4);" : "color:#a6e3a1;border-color:rgba(166,227,161,0.4);",
             is_degraded ? "Attention Required" : "All Normal",
@@ -694,6 +994,7 @@ cJSON* handle_tool_call(const char *tool_name, cJSON *args) {
             cJSON_AddStringToObject(content_obj, "text", "Lỗi: Tên service không hợp lệ hoặc thiếu ký tự an toàn.");
         } else {
             const char *svc = svc_item->valuestring;
+            record_event("diagnose", svc);
             char *show_argv[] = {"/bin/systemctl", "show", (char*)svc, "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts,MainPID", NULL};
             char *show_res = run_cmd_safe(show_argv);
             char *log_argv[] = {"/usr/bin/sudo", "/bin/journalctl", "-u", (char*)svc, "-n", "20", "--no-pager", NULL};
@@ -717,12 +1018,41 @@ cJSON* handle_tool_call(const char *tool_name, cJSON *args) {
             } else if (!is_allowed_action(action)) {
                 cJSON_AddStringToObject(content_obj, "text", "Lỗi: Hành động (action) không được phép. Chỉ cho phép: start, stop, restart, reload, status, enable, disable.");
             } else {
+                record_event(action, svc);
                 char *argv[] = {"/usr/bin/sudo", "/bin/systemctl", (char*)action, (char*)svc, NULL};
                 char *res = run_cmd_safe(argv);
                 cJSON_AddStringToObject(content_obj, "text", strlen(res) > 0 ? res : "Thao tác hoàn tất thành công.");
                 free(res);
             }
         }
+    } else if (strcmp(tool_name, "get_disk_usage") == 0) {
+        record_event("disk", "host-ops");
+        char *argv[] = {"/bin/df", "-h", "-x", "tmpfs", "-x", "devtmpfs", NULL};
+        char *res = run_cmd_safe(argv);
+        cJSON_AddStringToObject(content_obj, "text", strlen(res) > 0 ? res : "Không đọc được thông tin ổ đĩa.");
+        free(res);
+    } else if (strcmp(tool_name, "list_open_ports") == 0) {
+        record_event("ports", "host-ops");
+        char *argv[] = {"/bin/ss", "-tlnp", NULL};
+        char *res = run_cmd_safe(argv);
+        cJSON_AddStringToObject(content_obj, "text", strlen(res) > 0 ? res : "Không có cổng đang lắng nghe.");
+        free(res);
+    } else if (strcmp(tool_name, "get_recent_errors") == 0) {
+        record_event("errors", "host-ops");
+        char *argv[] = {"/usr/bin/sudo", "/bin/journalctl", "-p", "err", "-n", "15", "--no-pager", NULL};
+        char *res = run_cmd_safe(argv);
+        cJSON_AddStringToObject(content_obj, "text", strlen(res) > 0 ? res : "Không có log lỗi gần đây.");
+        free(res);
+    } else if (strcmp(tool_name, "get_top_processes") == 0) {
+        record_event("top", "host-ops");
+        char *argv[] = {"/bin/ps", "-eo", "pid,comm,pcpu,pmem,etime", "--sort=-pcpu", NULL};
+        char *res = run_cmd_safe(argv);
+        int lines = 0;
+        for (char *p = res; *p; p++) {
+            if (*p == '\n' && ++lines >= 15) { *p = '\0'; break; }
+        }
+        cJSON_AddStringToObject(content_obj, "text", strlen(res) > 0 ? res : "Không đọc được danh sách tiến trình.");
+        free(res);
     }
     cJSON_AddItemToArray(content_arr, content_obj);
     cJSON *result = cJSON_CreateObject();
@@ -736,6 +1066,9 @@ void print_help(const char *prog) {
     printf("Cách sử dụng: %s [tùy chọn]\n\n", prog);
     printf("Tùy chọn:\n");
     printf("  -p, --port <port>   Cổng HTTP cho Web Dashboard (Mặc định: %d hoặc biến môi trường PORT)\n", DEFAULT_WEB_PORT);
+    printf("  -H, --host <ip>     Địa chỉ bind HTTP (Mặc định: 0.0.0.0 để mở LAN, hoặc biến môi trường HOST)\n");
+    printf("  --lan               Cho phép thiết bị khác trong mạng LAN truy cập (tương đương --host 0.0.0.0)\n");
+    printf("  --localhost         Chỉ cho phép truy cập nội bộ trên máy này (tương đương --host 127.0.0.1)\n");
     printf("  --mcp-only          Chỉ chạy giao thức AI MCP (stdio), không mở Web Server\n");
     printf("  --web-only          Chỉ chạy Web Server Dashboard HTTP, không đọc MCP stdin\n");
     printf("  -v, --version       Hiển thị thông tin phiên bản và bản quyền\n");
@@ -749,6 +1082,12 @@ int main(int argc, char *argv[]) {
         if (p > 0 && p <= 65535) g_web_port = p;
     }
 
+    char *env_host = getenv("HOST");
+    if (env_host && strlen(env_host) > 0) {
+        snprintf(g_bind_host, sizeof(g_bind_host), "%s", env_host);
+        g_lan_mode = (strcmp(g_bind_host, "127.0.0.1") != 0 && strcmp(g_bind_host, "localhost") != 0);
+    }
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_help(argv[0]);
@@ -760,6 +1099,15 @@ int main(int argc, char *argv[]) {
         } else if ((strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--port") == 0) && i + 1 < argc) {
             int p = atoi(argv[++i]);
             if (p > 0 && p <= 65535) g_web_port = p;
+        } else if ((strcmp(argv[i], "-H") == 0 || strcmp(argv[i], "--host") == 0) && i + 1 < argc) {
+            snprintf(g_bind_host, sizeof(g_bind_host), "%s", argv[++i]);
+            g_lan_mode = (strcmp(g_bind_host, "127.0.0.1") != 0 && strcmp(g_bind_host, "localhost") != 0);
+        } else if (strcmp(argv[i], "--lan") == 0) {
+            snprintf(g_bind_host, sizeof(g_bind_host), "0.0.0.0");
+            g_lan_mode = 1;
+        } else if (strcmp(argv[i], "--localhost") == 0) {
+            snprintf(g_bind_host, sizeof(g_bind_host), "127.0.0.1");
+            g_lan_mode = 0;
         } else if (strcmp(argv[i], "--mcp-only") == 0) {
             g_enable_web = 0;
         } else if (strcmp(argv[i], "--web-only") == 0) {
@@ -767,12 +1115,26 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    detect_lan_ip(g_lan_ip, sizeof(g_lan_ip));
+
     signal(SIGINT, handle_signal);
     signal(SIGTERM, handle_signal);
     signal(SIGPIPE, SIG_IGN);
 
     pthread_t web_tid;
     if (g_enable_web) {
+        fprintf(stderr, "==============================================\n");
+        fprintf(stderr, " MCP Linux Service Manager v%s\n", VERSION);
+        fprintf(stderr, " Local URL : http://127.0.0.1:%d\n", g_web_port);
+        if (g_lan_mode) {
+            fprintf(stderr, " LAN URL   : http://%s:%d (Bind: %s)\n", g_lan_ip, g_web_port, g_bind_host);
+        } else {
+            fprintf(stderr, " Mode      : Localhost Only (Bind: %s)\n", g_bind_host);
+        }
+        fprintf(stderr, " Health    : http://%s:%d/health\n", g_lan_mode ? g_lan_ip : "127.0.0.1", g_web_port);
+        fprintf(stderr, " Metrics   : http://%s:%d/api/metrics\n", g_lan_mode ? g_lan_ip : "127.0.0.1", g_web_port);
+        fprintf(stderr, "==============================================\n");
+        fflush(stderr);
         pthread_create(&web_tid, NULL, web_dashboard_thread, NULL);
     }
 
@@ -864,6 +1226,38 @@ int main(int argc, char *argv[]) {
                 cJSON_AddItemToObject(s3, "properties", props);
                 cJSON_AddItemToObject(t3, "inputSchema", s3);
                 cJSON_AddItemToArray(tools, t3);
+
+                // Tool 6: get_disk_usage
+                cJSON *t_disk = cJSON_CreateObject();
+                cJSON_AddStringToObject(t_disk, "name", "get_disk_usage");
+                cJSON_AddStringToObject(t_disk, "description", "Kiểm tra dung lượng ổ đĩa hệ thống (df -h)");
+                cJSON *s_disk = cJSON_CreateObject(); cJSON_AddStringToObject(s_disk, "type", "object");
+                cJSON_AddItemToObject(t_disk, "inputSchema", s_disk);
+                cJSON_AddItemToArray(tools, t_disk);
+
+                // Tool 7: list_open_ports
+                cJSON *t_ports = cJSON_CreateObject();
+                cJSON_AddStringToObject(t_ports, "name", "list_open_ports");
+                cJSON_AddStringToObject(t_ports, "description", "Liệt kê các cổng mạng TCP đang lắng nghe (ss -tlnp)");
+                cJSON *s_ports = cJSON_CreateObject(); cJSON_AddStringToObject(s_ports, "type", "object");
+                cJSON_AddItemToObject(t_ports, "inputSchema", s_ports);
+                cJSON_AddItemToArray(tools, t_ports);
+
+                // Tool 8: get_recent_errors
+                cJSON *t_err = cJSON_CreateObject();
+                cJSON_AddStringToObject(t_err, "name", "get_recent_errors");
+                cJSON_AddStringToObject(t_err, "description", "Đọc 15 dòng log lỗi hệ thống gần nhất (journalctl -p err)");
+                cJSON *s_err = cJSON_CreateObject(); cJSON_AddStringToObject(s_err, "type", "object");
+                cJSON_AddItemToObject(t_err, "inputSchema", s_err);
+                cJSON_AddItemToArray(tools, t_err);
+
+                // Tool 9: get_top_processes
+                cJSON *t_top = cJSON_CreateObject();
+                cJSON_AddStringToObject(t_top, "name", "get_top_processes");
+                cJSON_AddStringToObject(t_top, "description", "Xem top 15 tiến trình tiêu tốn CPU/RAM nhiều nhất");
+                cJSON *s_top = cJSON_CreateObject(); cJSON_AddStringToObject(s_top, "type", "object");
+                cJSON_AddItemToObject(t_top, "inputSchema", s_top);
+                cJSON_AddItemToArray(tools, t_top);
 
                 cJSON_AddItemToObject(result, "tools", tools);
                 cJSON_AddItemToObject(resp, "result", result);
